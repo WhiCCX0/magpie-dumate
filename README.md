@@ -179,8 +179,8 @@ nothing is installed"），所以以后改 `index.mjs` 只要重载就生效，�
 ## 测试
 
 ```bash
-node run-tests.mjs --quick   # 24 个离线套件，不联网不耗积分（约 2 分钟）
-node run-tests.mjs           # 全部 36 套件（真实调用网关，消耗少量积分）
+node run-tests.mjs --quick   # 25 个离线套件，不联网不耗积分（约 2 分钟）
+node run-tests.mjs           # 全部 37 套件（真实调用网关，消耗少量积分）
 node run-tests.mjs test-smoke test-stress   # 只跑指定套件
 node run-tests.mjs --quick test-unit test-static   # 只跑指定离线套件（秒级）
 ```
@@ -208,6 +208,7 @@ node run-tests.mjs --quick test-unit test-static   # 只跑指定离线套件（
 | test-delivery-review | 交付链审查（指引/文档/报错/路径） |
 | test-edge-cases | 401 自愈 / windows 计算 / null 字段 / X-Magpie-Effort 头消费 |
 | test-daily-quota | 每日积分包 / 今日用量 / 分包到期剩余 |
+| test-issue-fixes | 上游 issue 回归：#3 多账号 seat / #13 设备头 / #14 残留目录 / #6 上游入口唯一 |
 | test-bug-regression | 已修 bug 的回归哨兵（6 个专杀用例） |
 | test-determinism | 跨套件确定性（两轮签名比对） |
 | test-upgrade-compat | 旧 seat / 脏 cookie / getAuth 抛错防御 |
@@ -361,6 +362,20 @@ TTL 7 天，损坏自愈，分析窗有界 8KB）。只学习不重试：本版�
 | `dumate-svc.baidu.com/gateway/apis/v1/chat/completions` | POST | 模型调用（消耗积分） |
 
 ## 变更记录
+
+### 0.5.1（2026-12-03 上游 issue 回归：#3 多账号 / #13 设备头 / #14 残留目录）
+
+- **#3 多账号互相顶号**：桌面登录只认 `activeProfileId` 指向的档案（原来兜底取
+  `accountProfiles[0]`，账号 B 会拿到账号 A 的 id）；三种登录方式不再回退到供应商常量名，
+  没有真实 `bceAccountId` 时派生稳定的 `acct-<hash>` seat id（同一登录稳定、不同登录不同），
+  该前缀的 id 永远不会作为 `X-Dumate-Account-Id` 发出去（回落 `global`）。
+- **#13 `qwen4-max` 400 `required headers invalid`**：补 `X-Dumate-Prd-Source: personal`
+  与真实的 `X-Dumate-Device-Id`（读桌面端 `qianfan_desk_xdg/data/sts/device_id.json`；
+  `DUMATE_DEVICE_ID` 可覆盖）。服务端验真，读不到就不发——绝不编造。
+- **#14 残留桌面目录压住模型清单**：网关 `/models` 的实时清单成为权威来源并最后合并
+  （旧的残留 `opencode.json` 只能补，不能盖），本地已推导的推理档位与窗口信息保留。
+- 新增 `test-issue-fixes` 6 项离线回归；`test-budget-clamp` 的 0600/0700 断言在
+  Windows 上按平台跳过（Windows 无 chmod 位，原断言必然假失败）。
 
 ### 0.5.0（2026-11-17 请求变换三件套：身份头 / 预算钳制 / 模型路由与上限学习）
 

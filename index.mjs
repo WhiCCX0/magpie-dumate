@@ -27,16 +27,42 @@
 // never reaching DuMate. Live probes the same day showed no other model honours
 // graded effort, so only that one model advertises levels. See README -> 推理档位.
 
-import { createDecipheriv } from "node:crypto"
+import { createDecipheriv, createHash } from "node:crypto"
 import { readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
-import { desktopUserDataDir } from "./paths.mjs"
+import { desktopUserDataDir, readDeviceId } from "./paths.mjs"
 import { loadModels } from "./models.mjs"
 import { applyReasoning, pickEffort } from "./reasoning.mjs"
 import { routeModel, applyBudget, loadCaps, saveCap, capsPath, tapLearningStream, LEARN_READ_CAP } from "./budget.mjs"
 
 const PROVIDER_ID = "dumate"
 const PROVIDER_NAME = "百度搭子 DuMate"
+
+// Issue #3: seats are told apart by accountId, so a fallback shared by every
+// login (the provider's display name) silently replaces the previous account.
+// A real id comes from /api/dumate/user/info or the desktop profile; when
+// neither has one, derive a stable per-login id and mark it so it can never be
+// sent to the gateway as X-Dumate-Account-Id.
+const SEAT_FALLBACK_PREFIX = "acct-"
+const looksLikeBceAccount = (v) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(String(v ?? "").trim())
+
+function seatAccountId({ bceAccountId, name, cookies } = {}) {
+  const real = String(bceAccountId ?? "").trim()
+  if (looksLikeBceAccount(real)) return real
+  const material =
+    (Array.isArray(cookies) ? cookies : []).map((c) => `${c?.name ?? ""}=${c?.value ?? ""}`).join("; ") ||
+    String(name ?? "").trim()
+  // Nothing distinguishes this login: leave it empty instead of inventing one
+  // id that every account would share.
+  if (!material) return ""
+  return SEAT_FALLBACK_PREFIX + createHash("sha256").update(material).digest("hex").slice(0, 16)
+}
+
+// Issue #13: the gateway verifies X-Dumate-Device-Id against its own records —
+// a fabricated value is rejected exactly like a missing header, so a missing
+// file simply means "send no device header". Read once per process.
+let deviceIdCache
+const gatewayDeviceId = () => (deviceIdCache ??= readDeviceId())
 
 const CONSOLE_BASE = "https://console.bce.baidu.com"
 const LOGIN_URL = "https://login.bce.baidu.com/?from=oa_dumate&redirect=https%3A%2F%2Fconsole.bce.baidu.com%2F"
@@ -103,6 +129,36 @@ async function listGatewayModels(token) {
   return rows.filter((m) => isChatModel(m?.id)).map((m) => [m.id, modelDefFromGateway(m)])
 }
 
+
+function defFromFallback(m) {
+  return {
+    name: m.name,
+    limit: { context: m.context, output: m.output },
+    tool_call: true,
+    reasoning: !!m.reasoning,
+    ...(m.variants ? { variants: m.variants } : {}),
+    attachment: false,
+    modalities: { input: ["text"], output: ["text"] },
+  }
+}
+
+// Issue #14: a desktop config left behind by an uninstalled app used to pin the
+// picker to its handful of stale ids. The gateway's own /models list is the
+// authority, so live entries land last — while keeping the metadata the local
+// catalog already derived (reasoning variants, per-model limits).
+function withLiveCatalog(catalog, live) {
+  if (!Array.isArray(live) || !live.length) return catalog
+  const merged = { ...catalog }
+  for (const m of live) {
+    if (!m?.id) continue
+    const known = merged[m.id]
+    const fresh = defFromFallback(m)
+    merged[m.id] = known
+      ? { ...known, ...fresh, reasoning: known.reasoning || fresh.reasoning, ...(known.variants ? { variants: known.variants } : {}) }
+      : fresh
+  }
+  return merged
+}
 
 async function discoverModels() {
   if (catalogCache.models && Date.now() - catalogCache.at < CATALOG_TTL_MS) return catalogCache.models
@@ -263,13 +319,19 @@ function readDesktopLogin() {
     const plain = Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString("utf8")
     const arr = JSON.parse(plain)
     if (!Array.isArray(arr) || !arr.length) return null
-    const profile = Array.isArray(auth.accountProfiles) && auth.activeProfileId
-      ? auth.accountProfiles.find((p) => p?.profileId === auth.activeProfileId)
-      : null
+    // Only the *active* profile describes this login. Falling back to the first
+    // profile hands account B the id of account A (issue #3); a single-profile
+    // install is the only case where the sole entry is unambiguous.
+    const profiles = Array.isArray(auth.accountProfiles)
+      ? auth.accountProfiles.filter((p) => p && typeof p === "object")
+      : []
+    const profile = auth.activeProfileId
+      ? profiles.find((p) => p?.profileId === auth.activeProfileId) ?? null
+      : profiles.length === 1 ? profiles[0] : null
     return {
       cookies: arr,
-      accountId: String(profile?.bceAccountId ?? auth?.accountProfiles?.[0]?.bceAccountId ?? ""),
-      name: String(profile?.displayName ?? auth?.accountProfiles?.[0]?.displayName ?? ""),
+      accountId: String(profile?.bceAccountId ?? ""),
+      name: String(profile?.displayName ?? ""),
       source: "desktop",
     }
   } catch {
@@ -513,26 +575,20 @@ export const DuMatePlugin = async (input = {}) => {
           // Collapsed so one upstream model cannot occupy two picker rows; see
           // collapseAliases(). User-added models are applied afterwards and are
           // never dropped — an explicit choice in the profile wins untouched.
-          ...collapseAliases({
-            ...Object.fromEntries(
-              (await (discoverModels().catch(() => null)) ?? FALLBACK_MODELS).map((m) => [
-                m.id,
-                {
-                  name: m.name,
-                  limit: { context: m.context, output: m.output },
-                  tool_call: true,
-                  reasoning: !!m.reasoning,
-                  ...(m.variants ? { variants: m.variants } : {}),
-                  attachment: false,
-                  modalities: { input: ["text"], output: ["text"] },
-                },
-              ]),
+          ...collapseAliases(
+            withLiveCatalog(
+              {
+                ...Object.fromEntries(FALLBACK_MODELS.map((m) => [m.id, defFromFallback(m)])),
+                // Real catalog from the active DuMate account (metadata only).
+                // Falls back to the last snapshot / shipped reference when the
+                // desktop config is gone.
+                ...loadModels({ stateDir: input.directory }),
+              },
+              // Live gateway catalog, last: it is the one source that cannot go
+              // stale (issue #14). Null when signed out or offline.
+              await discoverModels().catch(() => null),
             ),
-            // Real catalog from the active DuMate account (metadata only).
-            // Falls back to the last snapshot / shipped reference when the
-            // desktop config is gone.
-            ...loadModels({ stateDir: input.directory }),
-          }),
+          ),
           ...(was.models ?? {}),
         },
       }
@@ -621,7 +677,7 @@ export const DuMatePlugin = async (input = {}) => {
         // chain sends exactly these; without them some models 400 with
         // "required headers invalid"). Real accountId when the auth record
         // carries a sane one, "global" otherwise — never a caller-supplied value.
-        const accountId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(String(auth.accountId ?? ""))
+        const accountId = looksLikeBceAccount(auth.accountId) && !String(auth.accountId).startsWith(SEAT_FALLBACK_PREFIX)
           ? String(auth.accountId)
           : "global"
         // Trusted model names for routing: Map of normalized lookup key ->
@@ -726,6 +782,13 @@ export const DuMatePlugin = async (input = {}) => {
             headers.set("Content-Type", "application/json")
             headers.set("X-Dumate-Client-Type", "web")
             headers.set("X-Dumate-Account-Id", accountId)
+            // Issue #13: some model backends (qwen4-max and friends) verify the
+            // desktop device pair — a fabricated device id is rejected exactly
+            // like a missing one, so only the app's real value ever goes out.
+            headers.set("X-Dumate-Prd-Source", "personal")
+            const deviceId = gatewayDeviceId()
+            if (deviceId) headers.set("X-Dumate-Device-Id", deviceId)
+            else headers.delete("X-Dumate-Device-Id")
             headers.delete("x-api-key")
             headers.delete("content-length")
             const res = await fetch(req ? req.url : input, {
@@ -992,7 +1055,7 @@ export const DuMatePlugin = async (input = {}) => {
                 refresh: "",
                 expires: 0,
                 source: "desktop",
-                accountId: d.accountId || PROVIDER_NAME,
+                accountId: seatAccountId({ bceAccountId: d.accountId, name: d.name, cookies: d.cookies }),
                 name: d.name || "",
                 cookies: d.cookies,
               }
@@ -1032,7 +1095,7 @@ export const DuMatePlugin = async (input = {}) => {
                 refresh: "",
                 expires: 0,
                 source: "browser",
-                accountId: String(info?.bceAccountId ?? PROVIDER_NAME),
+                accountId: seatAccountId({ bceAccountId: info?.bceAccountId, name: info?.displayName, cookies }),
                 name: String(info?.displayName ?? ""),
                 cookies,
               }
@@ -1065,7 +1128,7 @@ export const DuMatePlugin = async (input = {}) => {
                 refresh: "",
                 expires: 0,
                 source: "manual",
-                accountId: String(info?.bceAccountId ?? PROVIDER_NAME),
+                accountId: seatAccountId({ bceAccountId: info?.bceAccountId, name: info?.displayName, cookies }),
                 name: String(info?.displayName ?? ""),
                 cookies,
               }
@@ -1081,6 +1144,9 @@ export default DuMatePlugin
 
 // Test hooks: pure helpers exported for unit tests (no network).
 export const _internal = {
+  seatAccountId,
+  withLiveCatalog,
+  readDeviceId,
   parseCookieString,
   buildCookieHeader,
   extractCsrfToken,
