@@ -363,6 +363,11 @@ TTL 7 天，损坏自愈，分析窗有界 8KB）。只学习不重试：本版�
 
 ## 变更记录
 
+### 已知限制
+
+- **上游"高需求"提示**（issue #9）：`We're currently experiencing high demand` 是网关对模型后端饱和的兜底文案，不是插件生成。插件不做自动重试（避免把一次饱和放大成多次计费请求），换模型或稍等重试即可。
+- **卸载桌面端要清 userData**（issue #14）：Windows 卸载器不删 `%APPDATA%\qianfan-desktop-app`。残留的 `opencode.json` 已不能压住网关实时清单，但 `device_id.json` 这类文件仍留在原处；想彻底清理请手动删除该目录。
+
 ### 0.5.1（2026-12-03 上游 issue 回归：#3 多账号 / #13 设备头 / #14 残留目录）
 
 - **#3 多账号互相顶号**：桌面登录只认 `activeProfileId` 指向的档案（原来兜底取
