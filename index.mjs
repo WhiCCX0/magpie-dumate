@@ -56,15 +56,43 @@ const FALLBACK_MODELS = [
 // kimi-k3, qwen3.8-max, doubao-seed-2-0-pro, …) plus the routing aliases the
 // desktop app itself uses (model-text, dm-auto-model/text.L0/L1/L2, mm.*).
 // Discover them once an hour from the signed-in desktop session and fall back
-// to the two aliases above when anything fails.
+// to the two aliases above when anything fails. Non-chat entries — routers,
+// per-feature helpers, embedding and reranker models — are filtered out.
 const CATALOG_TTL_MS = 60 * 60 * 1000
 let catalogCache = { at: 0, models: null }
 
-// Internal-only aliases the desktop app drives its own sub-features with; they
-// are not general chat models and would only clutter the picker.
-const INTERNAL_MODEL_RE = new RegExp(
-  "^(model-(artifact-validate|ppt-validate|coding-routing|gui-use|meeting-notes|mm|mm-fallback|reason-summary|routing|routing2|followup|aiassist|tm-.+)|qianfan-ocr|llm-mock|dumate-image.*)$",
-)
+const INTERNAL_MODEL_RE =
+  /^(model-(routing|routing2|followup|ppt-validate|artifact-validate|meeting-notes|reason-summary|wiki|gui-use|aiassist|coding-routing|mm|mm-fallback|tm-.+)|qianfan-ocr|llm-mock|qwen2\.5-vl|qwen3-embedding|qwen3-reranker|dumate-image.*)/i
+
+function isChatModel(id) {
+  return !!id && !INTERNAL_MODEL_RE.test(String(id))
+}
+
+function modelDefFromGateway(m) {
+  const input = Array.isArray(m?.modalities?.input) && m.modalities.input.length ? m.modalities.input : ["text"]
+  return {
+    name: m?.name || m?.id,
+    limit: { context: m?.limit?.input ?? 200_000, output: m?.limit?.output ?? 32_000 },
+    tool_call: true,
+    reasoning: true,
+    attachment: input.includes("image"),
+    modalities: { input, output: ["text"] },
+  }
+}
+
+// [id, def] pairs for every chat model the gateway advertises. Throws when the
+// gateway does not answer, so the caller can fall back to FALLBACK_MODELS.
+async function listGatewayModels(token) {
+  const res = await fetch(`${GATEWAY_BASE}/models`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "User-Agent": UA },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) throw new Error(`gateway /models HTTP ${res.status}`)
+  const json = await res.json()
+  const rows = Array.isArray(json?.data) ? json.data : []
+  return rows.filter((m) => isChatModel(m?.id)).map((m) => [m.id, modelDefFromGateway(m)])
+}
+
 
 async function discoverModels() {
   if (catalogCache.models && Date.now() - catalogCache.at < CATALOG_TTL_MS) return catalogCache.models
@@ -441,7 +469,18 @@ export const DuMatePlugin = async (input = {}) => {
 
     provider: {
       id: PROVIDER_ID,
-      async models(provider) {
+      // Live catalog when the gateway answers; the auto-routing aliases in
+      // FALLBACK_MODELS keep the provider usable when it does not.
+      async models(provider, { auth } = {}) {
+        if (auth?.type === "oauth" && Array.isArray(auth.cookies) && auth.cookies.length) {
+          try {
+            const { token } = await fetchGatewayToken(cookieHeaderOf(auth.cookies))
+            const pairs = await listGatewayModels(token)
+            if (pairs.length) return Object.fromEntries(pairs)
+          } catch {
+            // fall through to the static list
+          }
+        }
         return provider.models
       },
     },
