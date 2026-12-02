@@ -241,5 +241,48 @@ try {
   }
 } catch (e) { fail("上游入口唯一性", e) }
 
+/* ------------------------------------------------------------------ */
+console.log("[I7] 网关实时清单里的模型不会被自家可信清单拒掉（gpt-* 那批）")
+try {
+  const { noteLiveCatalog } = _internal
+  const liveOnly = "gpt-live-only"
+  noteLiveCatalog([{ id: liveOnly }, { id: "kimi-k31" }])
+  const realFetch = globalThis.fetch
+  const hits = []
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input?.url ?? String(input)
+    if (url.includes("/api/dumate/app/token/get")) {
+      return new Response(JSON.stringify({ code: 0, result: { token: "gw-token", expired_at: new Date(Date.now() + 3600e3).toISOString() } }), { status: 200 })
+    }
+    hits.push(url)
+    return new Response("{}", { status: 200 })
+  }
+  try {
+    const hooks = await DuMatePlugin({ directory: dir })
+    const loader = await hooks.auth.loader(async () => ({ type: "oauth", cookies: [{ name: "BDUSS", value: "zzz" }], accountId: "123456", source: "manual" }))
+    const res = await loader.fetch(new Request("https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: liveOnly, messages: [{ role: "user", content: "hi" }] }),
+    }))
+    if (res.status === 400) {
+      const body = await res.text()
+      if (/未知模型/.test(body)) throw new Error("实时目录里的模型被自家信任清单拒掉了: " + body.slice(0, 120))
+    }
+    if (!hits.length) throw new Error("请求没有到达网关（被本地拦截）")
+    // 真正的未知模型仍然要拒（不能因为放行 live 就把守门拆了）
+    const unknown = await loader.fetch(new Request("https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "definitely-not-a-model", messages: [{ role: "user", content: "hi" }] }),
+    }))
+    if (unknown.status !== 400) throw new Error("真正的未知模型应被拒绝，实际 " + unknown.status)
+  } finally {
+    globalThis.fetch = realFetch
+    noteLiveCatalog([])
+  }
+  ok("实时目录模型放行、真未知模型仍拒")
+} catch (e) { fail("信任清单跟随实时目录", e) }
+
 rmSync(dir, { recursive: true, force: true })
 console.log(process.exitCode ? "\n== 有失败项 ==" : "\n== 全部通过 ==")

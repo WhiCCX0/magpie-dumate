@@ -97,6 +97,21 @@ const FALLBACK_MODELS = [
 const CATALOG_TTL_MS = 60 * 60 * 1000
 let catalogCache = { at: 0, models: null }
 
+// The ids the gateway's /models listed most recently. The request path's trust
+// list has to follow the catalog magpie actually shows: models that exist only
+// upstream (the gpt-* relay entries DuMate lists for its own clients) would
+// otherwise be rejected by our own "unknown model" guard — a 400 the user sees
+// as "this model does not work".
+const liveModelIds = new Set()
+export function noteLiveCatalog(models) {
+  liveModelIds.clear()
+  for (const m of Array.isArray(models) ? models : []) {
+    const id = typeof m === "string" ? m : m?.id
+    if (id) liveModelIds.add(String(id))
+  }
+  return liveModelIds
+}
+
 const INTERNAL_MODEL_RE =
   /^(model-(routing|routing2|followup|ppt-validate|artifact-validate|meeting-notes|reason-summary|wiki|gui-use|aiassist|coding-routing|mm|mm-fallback|tm-.+)|qianfan-ocr|llm-mock|qwen2\.5-vl|qwen3-embedding|qwen3-reranker|dumate-image.*)/i
 
@@ -126,7 +141,9 @@ async function listGatewayModels(token) {
   if (!res.ok) throw new Error(`gateway /models HTTP ${res.status}`)
   const json = await res.json()
   const rows = Array.isArray(json?.data) ? json.data : []
-  return rows.filter((m) => isChatModel(m?.id)).map((m) => [m.id, modelDefFromGateway(m)])
+  const pairs = rows.filter((m) => isChatModel(m?.id)).map((m) => [m.id, modelDefFromGateway(m)])
+  noteLiveCatalog(pairs.map(([id]) => id))
+  return pairs
 }
 
 
@@ -193,6 +210,7 @@ async function discoverModels() {
     for (const m of FALLBACK_MODELS) if (!models.some((x) => x.id === m.id)) models.unshift(m)
     if (!models.length) return null
     catalogCache = { at: Date.now(), models }
+    noteLiveCatalog(models)
     return models
   } catch {
     return null
@@ -698,6 +716,7 @@ export const DuMatePlugin = async (input = {}) => {
           for (const id of [
             ...FALLBACK_MODELS.map((m) => m.id),
             ...Object.keys(loadModels({ stateDir: input.directory })),
+            ...liveModelIds,
             ...customModelKeys,
           ]) {
             const key = String(id).toLowerCase()
@@ -1145,6 +1164,8 @@ export default DuMatePlugin
 // Test hooks: pure helpers exported for unit tests (no network).
 export const _internal = {
   seatAccountId,
+  noteLiveCatalog,
+  liveModelIds,
   withLiveCatalog,
   readDeviceId,
   parseCookieString,
